@@ -24,10 +24,14 @@ flowchart TD
     TF[Terraform] --> AWS[AWS: VPC, EKS, RDS, S3, ECR, IAM]
     AWS --> EKS[EKS platform]
     ARGO --> EKS
-    ECR --> EKS
+    EKS --> NODES[Managed base node group + Karpenter pools]
+    ECR -->|Pulled by kubelet / container runtime| NODES
 
     TRIGGER[ML lifecycle workflow] --> TRAIN[Training Job]
-    DB[(RDS: labelled task data)] --> TRAIN
+    DB[(RDS PostgreSQL: tasks + mlflow databases)] --> TRAIN
+    MLFLOW --> DB
+    MLFLOW --> S3[(S3: MLflow artifacts)]
+    DRIFT --> S3
     SPOT[Karpenter training Spot NodePool] --> TRAIN
     TRAIN -->|model and metrics| MLFLOW[MLflow tracking and registry]
     MLFLOW --> CHECK{Candidate metric >= production?}
@@ -38,7 +42,9 @@ flowchart TD
     APPROVAL --> PROD[Set production alias]
     PROD --> SERVE[Production serving API]
 
-    CLIENT[HTTPS POST /predict] --> SERVE
+    CLIENT[HTTPS POST /predict] --> ALB[Internet-facing AWS ALB]
+    ALB --> GW[Gateway API HTTPRoute: exact POST /predict]
+    GW --> SERVE
     SERVE --> OBS[Prometheus, Grafana and Loki]
     DRIFT[Drift detection Job] --> OBS
 ```
@@ -63,9 +69,11 @@ flowchart TD
 | MLflow Tracking Server and Model Registry | Records experiment parameters, metrics and artifacts, and manages registered model versions. The `staging` and `production` aliases select which model version the serving API loads, independently of its container image version. |
 | EKS managed node group (`base`) | Provides baseline on-demand capacity for core cluster workloads. Starts with two nodes (minimum 2, maximum 3), labelled `workload=base`. MLflow is explicitly scheduled onto this node group, independently of Karpenter-provisioned capacity. |
 | Karpenter | Dynamically provisions workload-specific EC2 nodes through two NodePools: `general-ondemand` for serving and `training-spot` for training Jobs. The production serving HPA can increase pod replicas; Karpenter provisions additional nodes when those pods cannot be scheduled on existing capacity. |
+| AWS Load Balancer Controller and Gateway API | The `aws-alb` GatewayClass provisions an internet-facing AWS Application Load Balancer for production serving. Its `HTTPRoute` exposes only the exact `POST /predict` endpoint; staging has no public Gateway. |
+| External Secrets Operator, ClusterSecretStore and Reloader | External Secrets synchronises RDS credentials from AWS Secrets Manager into Kubernetes Secrets. Secrets are refreshed hourly; AWS rotates the application database credentials every 30 days, and Reloader restarts annotated consumers such as MLflow after secret changes. |
 | Amazon ECR | Stores the MLflow, ML Jobs and serving container images, tagged with immutable Git commit SHAs. It stores container images, not trained model artifacts. |
-| Amazon S3 | Provides MLflow artifact storage and stores the aggregate reports produced by drift detection. |
-| Amazon RDS PostgreSQL | Stores the labelled task data used by the training workflow. |
+| Amazon S3 | Stores MLflow model artifacts and aggregate drift reports. A separate bucket stores CloudTrail audit logs. |
+| Amazon RDS PostgreSQL | Hosts two logical databases: `tasks` for labelled task data and `mlflow` for MLflow backend metadata. They use separate application users and credentials. |
 | Prometheus and Alertmanager | Collect metrics and evaluate alerting rules for the platform and application. |
 | Grafana | Provides dashboards for application traffic, prediction latency, errors, model versions, deployment health and drift metrics. |
 | Loki and Alloy | Collect and store workload logs for querying through Grafana. |
@@ -87,10 +95,7 @@ daily schedule, or manually from GitHub Actions.
 3. **Stage:** an accepted candidate receives the `@staging` alias. The staging serving Deployment
    is restarted and an in-cluster smoke test checks the prediction service. A rejected candidate
    leaves the existing staging alias and Deployment unchanged.
-4. **Release:** a production release must be explicitly requested with `full_release: true` on a
-   manual `ML lifecycle` run. After staging succeeds, the protected `production` GitHub Environment
-   requires reviewer approval before the workflow moves `@production` and verifies the public
-   prediction endpoint.
+4. **Release:** after a successful CI push to `main`, the workflow requests production promotion once staging succeeds. The protected `production` GitHub Environment requires reviewer approval before the workflow changes `@production`. Scheduled and manual runs do not request production by default; a manual run can request it with `full_release: true`.
 5. **Rollback:** the protected `Production rollback` workflow can restore an existing registered
    model version to `@production`, restart serving and verify the public prediction response.
 
@@ -315,8 +320,10 @@ python -m pytest -q tests serving/tests
 | [`docs/threat-model.md`](docs/threat-model.md) | Threat model and trust boundaries |
 | [`docs/iam-policy.md`](docs/iam-policy.md) | IAM and workload permission details |
 
-## Contributing
+## Main limitations
 
-Open a pull request against `main` and let CI complete. Do not change MLflow aliases, modify
-production Deployments or run Terraform `apply`/`destroy` outside the documented workflows and
-approval process.
+- **Database availability:** RDS PostgreSQL is deployed in a single Availability Zone (`multi_az = false`). Automated backups are retained for seven days; this is not a highly available database configuration, but a cost trade-off for the project.
+- **EKS API exposure:** The public EKS API endpoint allows `0.0.0.0/0` by default. IAM authentication is still required, but the network access range should be restricted before using the setup in a real environment.
+- **TLS certificate:** The platform Terraform stack creates a self-signed ACM certificate when no certificate ARN is supplied. Provide a trusted ACM certificate for normal browser access.
+- **Monitoring retention and availability:** Prometheus and Loki use single-replica configurations with seven-day retention. Loki uses filesystem storage rather than an object-storage backend.
+- **Security scan enforcement:** Not every security finding blocks CI. Checkov is soft-fail, known vulnerabilities in the MLflow/jobs/serving dependency set produce warnings, and the Trivy image vulnerability scan is non-blocking. A green workflow does not mean every security finding has been resolved.
