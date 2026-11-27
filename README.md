@@ -54,6 +54,24 @@ flowchart TD
   image versions. The model is loaded from the registry when the serving process starts.
 - Only the production `POST /predict` route is exposed publicly. Management UIs, health endpoints
   and metrics remain internal or are accessed through `kubectl port-forward`.
+  
+## Platform components and their roles
+
+| Component | Role in this project |
+|---|---|
+| Argo CD | Reconciles platform and application resources from Git. It manages persistent workloads and the scheduled drift detection CronJob; GitHub Actions triggers the data, training and promotion Jobs. |
+| MLflow Tracking Server and Model Registry | Records experiment parameters, metrics and artifacts, and manages registered model versions. The `staging` and `production` aliases select which model version the serving API loads, independently of its container image version. |
+| EKS managed node group (`base`) | Provides baseline on-demand capacity for core cluster workloads. Starts with two nodes (minimum 2, maximum 3), labelled `workload=base`. MLflow is explicitly scheduled onto this node group, independently of Karpenter-provisioned capacity. |
+| Karpenter | Dynamically provisions workload-specific EC2 nodes through two NodePools: `general-ondemand` for serving and `training-spot` for training Jobs. The production serving HPA can increase pod replicas; Karpenter provisions additional nodes when those pods cannot be scheduled on existing capacity. |
+| Amazon ECR | Stores the MLflow, ML Jobs and serving container images, tagged with immutable Git commit SHAs. It stores container images, not trained model artifacts. |
+| Amazon S3 | Provides MLflow artifact storage and stores the aggregate reports produced by drift detection. |
+| Amazon RDS PostgreSQL | Stores the labelled task data used by the training workflow. |
+| Prometheus and Alertmanager | Collect metrics and evaluate alerting rules for the platform and application. |
+| Grafana | Provides dashboards for application traffic, prediction latency, errors, model versions, deployment health and drift metrics. |
+| Loki and Alloy | Collect and store workload logs for querying through Grafana. |
+| Pushgateway | Receives metrics from short-lived Kubernetes Jobs, such as drift detection, which may finish before Prometheus can scrape them. |
+
+Production serving uses a CPU-based HPA (70% target, 2–4 replicas). Staging remains at one replica without autoscaling. Karpenter scales node capacity to accommodate pending pods; it does not scale application replicas itself.
 
 ## Model lifecycle
 
