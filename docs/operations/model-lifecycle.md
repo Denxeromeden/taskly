@@ -2,7 +2,7 @@
 
 This guide explains how to prepare the Taskly dataset, train and evaluate a model, promote it to staging, release it to production, and roll production back to an existing model version.
 
-It covers the GitHub Actions workflows and Kubernetes workloads used for the model lifecycle. AWS and EKS provisioning are covered separately in [`foundation-deploy.md`](foundation-deploy.md).
+It covers the GitHub Actions workflows and Kubernetes workloads used for the model lifecycle. AWS and EKS provisioning are covered separately in [`foundation-deployment.md`](foundation-deployment.md).
 
 ## How the lifecycle is managed
 
@@ -265,7 +265,7 @@ kubectl -n ml-jobs logs job/<job-name> --all-containers=true
 
 The GitHub deployer role is restricted: it can create and inspect the documented Jobs and read Pod logs, but it is not granted Secret reads, `exec`, port-forward or RBAC modification. Use an appropriately authorized operator identity for interactive access; do not broaden the workflow role to make troubleshooting easier.
 
-For dashboards, Prometheus targets, alerts and Loki queries, see [`monitoring.md`](monitoring.md). For scheduled drift detection, reports and Pushgateway metrics, see [`mlops-drift.md`](mlops-drift.md). For RDS credential rotation, see [`secret-rotation.md`](secret-rotation.md).
+For dashboards, Prometheus targets, alerts and Loki queries, see [`monitoring.md`](monitoring.md). For scheduled drift detection, reports and Pushgateway metrics, see [`drift-detection.md`](drift-detection.md). For RDS credential rotation, see [`database-credentials.md`](database-credentials.md).
 
 ## Troubleshooting and safety
 

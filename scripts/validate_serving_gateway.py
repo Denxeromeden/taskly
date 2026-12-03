@@ -27,7 +27,7 @@ SERVICE_NAME = "serving-api"
 NETWORK_POLICY_NAME = "serving-api-ingress"
 PUBLIC_PATH = "/predict"
 BACKEND_PORT = 8000
-# docs/foundation-contract.yaml currently specifies public ALB client ingress.
+# docs/contracts/foundation.yaml currently specifies public ALB client ingress.
 CONTRACT_SOURCE_RANGES = ["0.0.0.0/0"]
 ROUTE_KINDS = frozenset({"HTTPRoute", "GRPCRoute", "TCPRoute", "TLSRoute", "UDPRoute"})
 

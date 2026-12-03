@@ -180,7 +180,7 @@ def test_valid_contract_passes():
 
 def test_foundation_contract_matches_validator_source_ranges():
     contract = yaml.safe_load(
-        (ROOT / "docs/foundation-contract.yaml").read_text(encoding="utf-8")
+        (ROOT / "docs" / "contracts" / "foundation.yaml").read_text(encoding="utf-8")
     )
     source_ranges = contract["gateway_api"]["serving"][
         "load_balancer_configuration"

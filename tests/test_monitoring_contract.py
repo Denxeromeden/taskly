@@ -201,13 +201,13 @@ def test_argocd_monitoring_app_and_project_scopes_are_explicit() -> None:
 
 
 def test_workload_contract_and_runbook_describe_monitoring_interfaces() -> None:
-    contract = read_yaml(ROOT / "docs" / "workload-contract.yaml")
+    contract = read_yaml(ROOT / "docs" / "contracts" / "workloads.yaml")
     assert contract["monitoring"]["namespace"] == "monitoring"
     assert contract["monitoring"]["components"]["prometheus"]["retention"] == "7d"
     assert contract["serving"]["metrics"] == "GET /metrics"
     assert contract["serving"]["metrics_scrape_interval"] == "30s"
 
-    runbook = (ROOT / "docs" / "runbooks" / "monitoring.md").read_text()
+    runbook = (ROOT / "docs" / "operations" / "monitoring.md").read_text()
     assert "port-forward" in runbook
     secret_template = (MONITORING / "templates" / "grafana-externalsecret.yaml").read_text()
     assert "mlflowops/monitoring/grafana-admin" in secret_template
@@ -234,9 +234,9 @@ def test_grafana_credentials_are_generated_and_synced_without_git_secrets() -> N
 
 
 def test_monitoring_security_boundaries_are_documented() -> None:
-    threat_model = (ROOT / "docs" / "threat-model.md").read_text()
-    trust_boundaries = (ROOT / "docs" / "trust-boundaries.mmd").read_text()
-    contract = read_yaml(ROOT / "docs" / "workload-contract.yaml")
+    threat_model = (ROOT / "docs" / "security" / "threat-model.md").read_text()
+    trust_boundaries = (ROOT / "docs" / "architecture" / "trust-boundaries.mmd").read_text()
+    contract = read_yaml(ROOT / "docs" / "contracts" / "workloads.yaml")
 
     assert "Monitoring credential disclosure" in threat_model
     assert "Log collector compromise or over-collection" in threat_model

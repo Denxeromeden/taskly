@@ -1,5 +1,5 @@
 workload_contract_version: 1
-foundation_contract: docs/foundation-contract.yaml
+foundation_contract: docs/contracts/foundation.yaml
 model:
   experiment: task-priority-classifier
   registered_name: task-priority-classifier

@@ -204,7 +204,7 @@ GitHub OIDC; do not add long-lived AWS access keys to repository secrets. Config
 `production` Environment with required reviewers before requesting a production release.
 
 Terraform `apply` and `destroy` require explicit human approval. See
-[`docs/runbooks/foundation-deploy.md`](docs/runbooks/foundation-deploy.md) for the full procedure,
+[`docs/operations/foundation-deployment.md`](docs/operations/foundation-deployment.md) for the full procedure,
 expected checks and credential-rotation steps.
 
 ## GitHub Actions workflows
@@ -247,8 +247,8 @@ The Argo CD-managed drift CronJob compares recent labelled data with an older re
 uses the production model to evaluate prediction drift, uploads an aggregate report to S3 and
 publishes metrics to Pushgateway. It is configured for a six-hour schedule; follow the drift runbook to validate and test it.
 
-See [`docs/runbooks/monitoring.md`](docs/runbooks/monitoring.md) and
-[`docs/runbooks/mlops-drift.md`](docs/runbooks/mlops-drift.md) for dashboards, alerts, log queries
+See [`docs/operations/monitoring.md`](docs/operations/monitoring.md) and
+[`docs/operations/drift-detection.md`](docs/operations/drift-detection.md) for dashboards, alerts, log queries
 and drift operations.
 
 ## Local development
@@ -331,17 +331,17 @@ python -m pytest -q tests serving/tests
 | Document | Description |
 |---|---|
 | [`deploy/argocd/README.md`](deploy/argocd/README.md) | Argo CD ownership and workload reconciliation |
-| [`docs/workload-contract.yaml`](docs/workload-contract.yaml) | Model, MLflow, Jobs, serving and monitoring interfaces |
-| [`docs/foundation-contract.yaml`](docs/foundation-contract.yaml) | AWS, cluster, storage, identity and network contract |
-| [`docs/runbooks/mlops-day2.md`](docs/runbooks/mlops-day2.md) | Data Jobs, training, staging promotion and serving operations |
-| [`docs/runbooks/mlops-drift.md`](docs/runbooks/mlops-drift.md) | Drift detection, reports and Pushgateway operations |
-| [`docs/runbooks/monitoring.md`](docs/runbooks/monitoring.md) | Grafana, Prometheus, alerts and Loki |
-| [`docs/runbooks/foundation-deploy.md`](docs/runbooks/foundation-deploy.md) | AWS foundation deployment and verification |
-| [`docs/runbooks/secret-rotation.md`](docs/runbooks/secret-rotation.md) | Credential rotation |
-| [`docs/runbooks/teardown.md`](docs/runbooks/teardown.md) | Safe teardown and cleanup |
-| [`docs/versions.md`](docs/versions.md) | Pinned Terraform, Helm, ML and application versions |
-| [`docs/threat-model.md`](docs/threat-model.md) | Threat model and trust boundaries |
-| [`docs/iam-policy.md`](docs/iam-policy.md) | IAM and workload permission details |
+| [`docs/contracts/workloads.yaml`](docs/contracts/workloads.yaml) | Model, MLflow, Jobs, serving and monitoring interfaces |
+| [`docs/contracts/foundation.yaml`](docs/contracts/foundation.yaml) | AWS, cluster, storage, identity and network contract |
+| [`docs/operations/model-lifecycle.md`](docs/operations/model-lifecycle.md) | Data Jobs, training, staging promotion and serving operations |
+| [`docs/operations/drift-detection.md`](docs/operations/drift-detection.md) | Drift detection, reports and Pushgateway operations |
+| [`docs/operations/monitoring.md`](docs/operations/monitoring.md) | Grafana, Prometheus, alerts and Loki |
+| [`docs/operations/foundation-deployment.md`](docs/operations/foundation-deployment.md) | AWS foundation deployment and verification |
+| [`docs/operations/database-credentials.md`](docs/operations/database-credentials.md) | Credential rotation |
+| [`docs/operations/teardown.md`](docs/operations/teardown.md) | Safe teardown and cleanup |
+| [`docs/reference/versions.md`](docs/reference/versions.md) | Pinned Terraform, Helm, ML and application versions |
+| [`docs/security/threat-model.md`](docs/security/threat-model.md) | Threat model and trust boundaries |
+| [`docs/security/iam-policy.md`](docs/security/iam-policy.md) | IAM and workload permission details |
 
 ## Main limitations
 

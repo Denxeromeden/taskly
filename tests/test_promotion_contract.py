@@ -5,7 +5,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTRACT_PATH = ROOT / "docs" / "workload-contract.yaml"
+CONTRACT_PATH = ROOT / "docs" / "contracts" / "workloads.yaml"
 PROMOTION_MANIFESTS = [
     ROOT / "jobs" / "manifests" / "promote.yaml",
     ROOT / "jobs" / "manifests" / "promote-production.yaml",
