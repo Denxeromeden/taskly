@@ -10,7 +10,7 @@ metadata:
     app.kubernetes.io/managed-by: github-actions
 spec:
   backoffLimit: 1
-  activeDeadlineSeconds: 300
+  activeDeadlineSeconds: 600
   template:
     metadata:
       labels:
@@ -35,17 +35,44 @@ spec:
             - python
             - jobs/promote.py
           env:
+            - name: TASKS_DB_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: tasks-db-credentials
+                  key: host
+            - name: TASKS_DB_PORT
+              valueFrom:
+                secretKeyRef:
+                  name: tasks-db-credentials
+                  key: port
+            - name: TASKS_DB_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: tasks-db-credentials
+                  key: dbname
+            - name: TASKS_DB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: tasks-db-credentials
+                  key: username
+            - name: TASKS_DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: tasks-db-credentials
+                  key: password
             - name: MLFLOW_TRACKING_URI
               value: http://mlflow.mlflow.svc.cluster.local:5000
             - name: MODEL_NAME
               value: task-priority-classifier
+            - name: PROMOTION_MIN_EVAL_ROWS
+              value: "100"
           resources:
             requests:
               cpu: 100m
               memory: 256Mi
             limits:
               cpu: 500m
-              memory: 512Mi
+              memory: 1Gi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -11,12 +11,15 @@ model:
     - medium
     - high
   promotion_metric: f1_macro
+  # f1_macro is computed on the shared evaluation window, not on the training
+  # run's random holdout.
+  promotion_evaluation: shared_new_rows_since_train_max_id
   promotion_rule: candidate_greater_than_or_equal_to_production
   aliases:
     - staging
     - production
   training_script: model/train.py
-  training_script_mutable: false
+  training_script_mutable: true
 mlflow:
   namespace: mlflow
   service: mlflow

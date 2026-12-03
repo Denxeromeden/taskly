@@ -1,404 +1,617 @@
-import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 
-from jobs.promote import PromotionError, main, promote_latest_model
+from jobs.db import LabeledTask
+from jobs.promotion_eval import rows_hash
+from jobs.promote import (
+    DEFAULT_MODEL_NAME,
+    PromotionError,
+    find_pending_candidate,
+    main,
+    promote_pending_model,
+)
 
 
-class MlflowMissingAliasError(Exception):
+MODEL_NAME = DEFAULT_MODEL_NAME
+
+
+class MissingAliasError(Exception):
     error_code = "RESOURCE_DOES_NOT_EXIST"
 
 
-class MlflowInvalidParameterError(Exception):
+class InvalidParameterAliasError(Exception):
     error_code = "INVALID_PARAMETER_VALUE"
 
 
+def model_version(version, *, train_max_id=None, status=None, run_id=None):
+    tags = {}
+    if train_max_id is not None:
+        tags["train_max_id"] = str(train_max_id)
+    if status is not None:
+        tags["promotion_status"] = status
+    return SimpleNamespace(
+        version=str(version),
+        tags=tags,
+        run_id=run_id or f"run-{version}",
+    )
+
+
 class StubMlflowClient:
-    def __init__(self, versions, metrics, production=None, staging=None):
-        self.versions = versions
-        self.metrics = metrics
+    def __init__(
+        self,
+        versions,
+        *,
+        production=None,
+        staging=None,
+        search_error=None,
+        alias_update_error=None,
+        tag_error=None,
+    ):
+        self.versions = list(versions)
         self.aliases = {}
         if production is not None:
             self.aliases["production"] = production
         if staging is not None:
             self.aliases["staging"] = staging
+        self.search_error = search_error
+        self.alias_update_error = alias_update_error
+        self.tag_error = tag_error
         self.alias_updates = []
-        self.run_lookups = []
         self.alias_lookups = []
+        self.tag_calls = []
+        self.run_lookups = []
+        self.run_metrics = {}
+        self.version_lookups = []
+
+    def _find(self, version):
+        for item in self.versions:
+            if str(item.version) == str(version):
+                return item
+        return None
 
     def search_model_versions(self, *, filter_string):
-        assert filter_string == "name = 'task-priority-classifier'"
+        assert filter_string == f"name = '{MODEL_NAME}'"
+        if self.search_error is not None:
+            raise self.search_error
         return list(self.versions)
 
-    def get_run(self, run_id):
-        self.run_lookups.append(run_id)
-        if run_id not in self.metrics:
-            raise AssertionError(f"Unexpected run lookup: {run_id}")
-        return SimpleNamespace(data=SimpleNamespace(metrics=self.metrics[run_id]))
+    def get_model_version(self, name, version):
+        self.version_lookups.append((name, str(version)))
+        found = self._find(version)
+        if found is None:
+            raise AssertionError(f"unexpected model version lookup: {version}")
+        return found
 
     def get_model_version_by_alias(self, name, alias):
         self.alias_lookups.append((name, alias))
         if alias not in self.aliases:
-            raise MlflowMissingAliasError(f"{alias} alias does not exist")
+            raise MissingAliasError(f"{alias} alias does not exist")
         return self.aliases[alias]
 
     def set_registered_model_alias(self, name, alias, version):
+        if self.alias_update_error is not None:
+            raise self.alias_update_error
+        found = self._find(version)
+        if found is None:
+            found = SimpleNamespace(version=str(version), tags={})
+        self.aliases[alias] = found
         self.alias_updates.append((name, alias, str(version)))
-        matching_version = next(
-            (item for item in self.versions if str(item.version) == str(version)),
-            SimpleNamespace(version=str(version), run_id=None),
+
+    def set_model_version_tag(self, name, version, key, value):
+        if self.tag_error is not None:
+            raise self.tag_error
+        found = self._find(version)
+        if found is None:
+            raise AssertionError(f"unexpected tag target: {version}")
+        self.tag_calls.append((name, str(version), key, value))
+        found.tags[key] = value
+
+    def get_run(self, run_id):
+        self.run_lookups.append(run_id)
+        return SimpleNamespace(
+            data=SimpleNamespace(metrics=self.run_metrics.get(run_id, {}))
         )
-        self.aliases[alias] = matching_version
 
 
-def model_version(version, run_id):
-    return SimpleNamespace(version=str(version), run_id=run_id)
+class RecordingLoader:
+    def __init__(self, rows):
+        self.rows = list(rows)
+        self.calls = []
+
+    def __call__(self, after_id, up_to_id):
+        self.calls.append((after_id, up_to_id))
+        return [
+            row for row in self.rows if after_id < row.id <= up_to_id
+        ]
 
 
-def test_first_candidate_sets_staging_only_and_logs_initial_decision():
-    client = StubMlflowClient(
-        versions=[model_version(1, "run-1"), model_version(2, "run-2")],
-        metrics={"run-1": {"f1_macro": 0.71}, "run-2": {"f1_macro": 0.82}},
+class RecordingScorer:
+    def __init__(self, scores):
+        self.scores = scores
+        self.calls = []
+
+    def __call__(self, model_uri, rows):
+        self.calls.append((model_uri, [row.id for row in rows]))
+        return self.scores[model_uri]
+
+
+def uri(version):
+    return f"models:/{MODEL_NAME}/{version}"
+
+
+def task(task_id, priority="low"):
+    return LabeledTask(
+        id=task_id,
+        title=f"title {task_id}",
+        description=f"description {task_id}",
+        priority=priority,
     )
+
+
+def test_no_pending_candidate_leaves_aliases_and_scoring_untouched():
+    staging = model_version(1, train_max_id=5, status="promoted")
+    client = StubMlflowClient(
+        [staging, model_version(2, train_max_id=6, status="rejected")],
+        staging=staging,
+    )
+    loader = RecordingLoader([task(11), task(12)])
+    scorer = RecordingScorer({})
     logs = []
 
-    result = promote_latest_model(client, log=logs.append)
+    result = promote_pending_model(
+        client,
+        loader=loader,
+        now_id=20,
+        scorer=scorer,
+        min_eval_rows=1,
+        log=logs.append,
+    )
+
+    assert result.decision == "NO_PENDING_CANDIDATE"
+    assert result.candidate_version is None
+    assert client.alias_updates == []
+    assert loader.calls == []
+    assert scorer.calls == []
+    assert client.run_lookups == []
+    assert "registered versions found" in logs[0]
+    assert "decision=NO_PENDING_CANDIDATE" in logs[-1]
+
+
+def test_first_candidate_without_production_moves_staging_without_scoring():
+    candidate = model_version(2, train_max_id=10, status="pending")
+    client = StubMlflowClient([candidate])
+    loader = RecordingLoader([task(11)])
+    scorer = RecordingScorer({})
+
+    result = promote_pending_model(
+        client,
+        loader=loader,
+        now_id=20,
+        scorer=scorer,
+        min_eval_rows=1,
+    )
 
     assert result.decision == "INITIAL_STAGING_CANDIDATE"
     assert result.candidate_version == "2"
-    assert result.candidate_metric == pytest.approx(0.82)
     assert result.production_version is None
-    assert client.alias_updates == [("task-priority-classifier", "staging", "2")]
-    assert client.aliases["staging"].version == "2"
-    assert "production" not in client.aliases
-    assert client.alias_lookups == [("task-priority-classifier", "production")]
-    assert "registered versions found" in logs[0]
-    assert "decision=INITIAL_STAGING_CANDIDATE" in logs[1]
+    assert client.alias_updates == [(MODEL_NAME, "staging", "2")]
+    assert client.aliases["staging"] is candidate
+    assert client.tag_calls == [
+        (MODEL_NAME, "2", "promotion_status", "promoted")
+    ]
+    assert loader.calls == []
+    assert scorer.calls == []
 
 
-def test_first_candidate_handles_mlflow_invalid_parameter_missing_alias():
-    class InvalidParameterMissingAliasClient(StubMlflowClient):
-        def get_model_version_by_alias(self, name, alias):
-            self.alias_lookups.append((name, alias))
-            raise MlflowInvalidParameterError(
-                f"INVALID_PARAMETER_VALUE: Registered model alias {alias} not found."
-            )
-
-    client = InvalidParameterMissingAliasClient(
-        versions=[model_version(1, "run-1")],
-        metrics={"run-1": {"f1_macro": 1.0}},
-    )
-    logs = []
-
-    result = promote_latest_model(client, log=logs.append)
-
-    assert result.decision == "INITIAL_STAGING_CANDIDATE"
-    assert result.candidate_version == "1"
-    assert result.production_version is None
-    assert client.alias_updates == [("task-priority-classifier", "staging", "1")]
-    assert client.aliases["staging"].version == "1"
-    assert "production" not in client.aliases
-    assert "decision=INITIAL_STAGING_CANDIDATE" in logs[-1]
-
-
-def test_unrelated_invalid_parameter_alias_lookup_error_fails_closed():
-    class InvalidParameterClient(StubMlflowClient):
-        def get_model_version_by_alias(self, name, alias):
-            self.alias_lookups.append((name, alias))
-            raise MlflowInvalidParameterError(
-                "INVALID_PARAMETER_VALUE: Invalid model version alias value."
-            )
-
-    production = model_version(4, "production-run")
-    staging = model_version(3, "staging-run")
-    client = InvalidParameterClient(
-        versions=[model_version(5, "candidate-run")],
-        metrics={"candidate-run": {"f1_macro": 0.9}},
-        production=production,
+def test_pending_candidate_already_in_production_is_a_tag_repairing_noop():
+    candidate = model_version(5, train_max_id=10, status="pending")
+    staging = model_version(4, train_max_id=9, status="promoted")
+    client = StubMlflowClient(
+        [staging, candidate],
         staging=staging,
+        production=candidate,
+    )
+    loader = RecordingLoader([task(11)])
+    scorer = RecordingScorer({})
+
+    result = promote_pending_model(
+        client,
+        loader=loader,
+        now_id=20,
+        scorer=scorer,
+        min_eval_rows=1,
     )
 
-    with pytest.raises(MlflowInvalidParameterError, match="Invalid model version alias"):
-        promote_latest_model(client)
-
+    assert result.decision == "NOOP_ALREADY_PRODUCTION"
+    assert result.candidate_version == "5"
+    assert result.production_version == "5"
     assert client.alias_updates == []
-    assert client.aliases["production"] is production
-    assert client.aliases["staging"] is staging
+    assert client.tag_calls == [
+        (MODEL_NAME, "5", "promotion_status", "promoted")
+    ]
+    assert loader.calls == []
+    assert scorer.calls == []
 
 
-def test_equal_candidate_metric_passes_and_updates_staging():
-    production = model_version(3, "production-run")
+def test_insufficient_rows_defer_and_keep_the_candidate_pending():
+    candidate = model_version(2, train_max_id=10, status="pending")
+    production = model_version(1, train_max_id=8, status="promoted")
     client = StubMlflowClient(
-        versions=[model_version(4, "candidate-run")],
-        metrics={"candidate-run": {"f1_macro": 0.8}, "production-run": {"f1_macro": 0.8}},
+        [production, candidate],
         production=production,
     )
-
-    result = promote_latest_model(client)
-
-    assert result.decision == "PROMOTED_TO_STAGING"
-    assert result.production_version == "3"
-    assert result.production_metric == pytest.approx(0.8)
-    assert client.alias_updates == [("task-priority-classifier", "staging", "4")]
-    assert client.aliases["production"] is production
-
-
-def test_better_candidate_metric_updates_staging():
-    client = StubMlflowClient(
-        versions=[model_version(5, "candidate-run")],
-        metrics={"candidate-run": {"f1_macro": 0.91}, "production-run": {"f1_macro": 0.9}},
-        production=model_version(4, "production-run"),
-    )
-
-    result = promote_latest_model(client)
-
-    assert result.decision == "PROMOTED_TO_STAGING"
-    assert client.alias_updates == [("task-priority-classifier", "staging", "5")]
-
-
-def test_regressed_candidate_is_rejected_without_changing_any_alias():
-    production = model_version(5, "production-run")
-    staging = model_version(4, "staging-run")
-    client = StubMlflowClient(
-        versions=[model_version(6, "candidate-run"), production, staging],
-        metrics={
-            "candidate-run": {"f1_macro": 0.79},
-            "production-run": {"f1_macro": 0.8},
-            "staging-run": {"f1_macro": 0.84},
-        },
-        production=production,
-        staging=staging,
-    )
+    rows = [task(11), task(12)]
+    loader = RecordingLoader(rows)
+    scorer = RecordingScorer({})
     logs = []
 
-    result = promote_latest_model(client, log=logs.append)
+    result = promote_pending_model(
+        client,
+        loader=loader,
+        now_id=20,
+        scorer=scorer,
+        min_eval_rows=3,
+        log=logs.append,
+    )
+
+    assert result.decision == "DEFERRED_INSUFFICIENT_NEW_DATA"
+    assert result.eval_rows == 2
+    assert result.eval_min_id == 11
+    assert result.eval_max_id == 12
+    assert result.eval_hash == rows_hash(rows)
+    assert client.alias_updates == []
+    assert client.tag_calls == []
+    assert candidate.tags["promotion_status"] == "pending"
+    assert loader.calls == [(10, 20)]
+    assert scorer.calls == []
+    assert "eval_rows=2" in logs[-1]
+    assert "decision=DEFERRED_INSUFFICIENT_NEW_DATA" in logs[-1]
+
+
+def test_logged_metric_regression_can_still_promote_on_shared_rows():
+    candidate = model_version(
+        2, train_max_id=10, status="pending", run_id="candidate-run"
+    )
+    production = model_version(
+        1, train_max_id=8, status="promoted", run_id="production-run"
+    )
+    client = StubMlflowClient(
+        [production, candidate],
+        production=production,
+        staging=production,
+    )
+    client.run_metrics = {
+        "candidate-run": {"f1_macro": 0.70},
+        "production-run": {"f1_macro": 0.90},
+    }
+    rows = [task(11), task(12), task(13), task(14), task(15)]
+    loader = RecordingLoader(rows)
+    scorer = RecordingScorer({uri("2"): 0.85, uri("1"): 0.80})
+
+    result = promote_pending_model(
+        client,
+        loader=loader,
+        now_id=20,
+        scorer=scorer,
+        min_eval_rows=3,
+    )
+
+    assert result.decision == "PROMOTED_TO_STAGING"
+    assert result.candidate_metric == pytest.approx(0.85)
+    assert result.production_metric == pytest.approx(0.80)
+    assert result.eval_rows == 5
+    assert client.alias_updates == [(MODEL_NAME, "staging", "2")]
+    assert client.aliases["staging"] is candidate
+    assert client.tag_calls == [
+        (MODEL_NAME, "2", "promotion_status", "promoted")
+    ]
+    assert loader.calls == [(10, 20)]
+    assert scorer.calls == [
+        (uri("2"), [11, 12, 13, 14, 15]),
+        (uri("1"), [11, 12, 13, 14, 15]),
+    ]
+    assert client.run_lookups == []
+
+
+def test_shared_row_regression_rejects_even_with_better_logged_metrics():
+    candidate = model_version(
+        2, train_max_id=10, status="pending", run_id="candidate-run"
+    )
+    production = model_version(
+        1, train_max_id=8, status="promoted", run_id="production-run"
+    )
+    client = StubMlflowClient(
+        [production, candidate],
+        production=production,
+        staging=production,
+    )
+    client.run_metrics = {
+        "candidate-run": {"f1_macro": 0.90},
+        "production-run": {"f1_macro": 0.70},
+    }
+    rows = [task(11), task(12), task(13), task(14), task(15)]
+    loader = RecordingLoader(rows)
+    scorer = RecordingScorer({uri("2"): 0.80, uri("1"): 0.85})
+    logs = []
+
+    result = promote_pending_model(
+        client,
+        loader=loader,
+        now_id=20,
+        scorer=scorer,
+        min_eval_rows=3,
+        log=logs.append,
+    )
 
     assert result.decision == "REJECTED_METRIC_REGRESSION"
+    assert result.candidate_metric == pytest.approx(0.80)
+    assert result.production_metric == pytest.approx(0.85)
     assert client.alias_updates == []
-    assert client.aliases["staging"] is staging
+    assert client.aliases["staging"] is production
     assert client.aliases["production"] is production
-    assert "production_version=5" in logs[-1]
-    assert "candidate_f1_macro=0.790000" in logs[-1]
-    assert "production_f1_macro=0.800000" in logs[-1]
+    assert client.tag_calls == [
+        (MODEL_NAME, "2", "promotion_status", "rejected")
+    ]
+    assert client.run_lookups == []
+    assert "candidate_f1_macro=0.800000" in logs[-1]
+    assert "production_f1_macro=0.850000" in logs[-1]
+    assert "decision=REJECTED_METRIC_REGRESSION" in logs[-1]
 
 
-@pytest.mark.parametrize(
-    "candidate_metric,expected_decision,expected_update",
-    [
-        (0.7999996, "REJECTED_METRIC_REGRESSION", False),
-        (0.8000004, "PROMOTED_TO_STAGING", True),
-    ],
-)
-def test_metric_comparison_uses_full_precision(
-    candidate_metric, expected_decision, expected_update
-):
+def test_equal_shared_row_scores_promote():
+    candidate = model_version(2, train_max_id=10, status="pending")
+    production = model_version(1, train_max_id=8, status="promoted")
     client = StubMlflowClient(
-        versions=[model_version(7, "candidate-run")],
-        metrics={"candidate-run": {"f1_macro": candidate_metric}, "production-run": {"f1_macro": 0.8}},
-        production=model_version(6, "production-run"),
-    )
-
-    result = promote_latest_model(client)
-
-    assert f"{candidate_metric:.6f}" == "0.800000"
-    assert result.decision == expected_decision
-    assert bool(client.alias_updates) is expected_update
-
-
-def test_candidate_is_compared_to_production_not_the_current_staging_alias():
-    production = model_version(6, "production-run")
-    staging = model_version(8, "staging-run")
-    candidate = model_version(9, "candidate-run")
-    client = StubMlflowClient(
-        versions=[production, staging, candidate],
-        metrics={
-            "production-run": {"f1_macro": 0.80},
-            "staging-run": {"f1_macro": 0.99},
-            "candidate-run": {"f1_macro": 0.85},
-        },
+        [production, candidate],
         production=production,
-        staging=staging,
+        staging=production,
     )
+    loader = RecordingLoader([task(11), task(12), task(13)])
+    scorer = RecordingScorer({uri("2"): 0.80, uri("1"): 0.80})
 
-    result = promote_latest_model(client)
+    result = promote_pending_model(
+        client,
+        loader=loader,
+        now_id=20,
+        scorer=scorer,
+        min_eval_rows=3,
+    )
 
     assert result.decision == "PROMOTED_TO_STAGING"
-    assert result.production_version == "6"
-    assert client.run_lookups == ["candidate-run", "production-run"]
-    assert client.aliases["staging"].version == "9"
-    assert client.aliases["production"] is production
-    assert client.alias_updates == [("task-priority-classifier", "staging", "9")]
+    assert client.alias_updates == [(MODEL_NAME, "staging", "2")]
 
 
-def test_rejected_candidate_preserves_previous_staging_alias():
-    production = model_version(6, "production-run")
-    staging = model_version(8, "staging-run")
+def test_loader_window_starts_after_the_newer_of_both_training_cutoffs():
+    candidate = model_version(2, train_max_id=10, status="pending")
+    production = model_version(1, train_max_id=15, status="promoted")
     client = StubMlflowClient(
-        versions=[production, staging, model_version(9, "candidate-run")],
-        metrics={
-            "production-run": {"f1_macro": 0.80},
-            "staging-run": {"f1_macro": 0.86},
-            "candidate-run": {"f1_macro": 0.79},
-        },
+        [production, candidate],
         production=production,
-        staging=staging,
+        staging=production,
+    )
+    rows = [task(16), task(17), task(18)]
+    loader = RecordingLoader(rows)
+    scorer = RecordingScorer({uri("2"): 0.90, uri("1"): 0.80})
+
+    result = promote_pending_model(
+        client,
+        loader=loader,
+        now_id=25,
+        scorer=scorer,
+        min_eval_rows=3,
     )
 
-    result = promote_latest_model(client)
-
-    assert result.decision == "REJECTED_METRIC_REGRESSION"
-    assert client.alias_updates == []
-    assert client.aliases["staging"] is staging
-    assert client.aliases["production"] is production
-    assert client.run_lookups == ["candidate-run", "production-run"]
+    assert result.decision == "PROMOTED_TO_STAGING"
+    assert loader.calls == [(15, 25)]
+    assert scorer.calls[0][1] == [16, 17, 18]
+    assert scorer.calls[1][1] == [16, 17, 18]
 
 
-@pytest.mark.parametrize(
-    "candidate_metrics,production_metrics",
-    [
-        ({}, {"f1_macro": 0.8}),
-        ({"f1_macro": 0.9}, {}),
-        ({"f1_macro": "0.9"}, {"f1_macro": 0.8}),
-        ({"f1_macro": float("nan")}, {"f1_macro": 0.8}),
-    ],
-)
-def test_missing_or_non_numeric_metric_fails_closed(
-    candidate_metrics, production_metrics
-):
+def test_missing_candidate_boundary_fails_closed_before_loading_rows():
+    candidate = model_version(2, status="pending")
+    production = model_version(1, train_max_id=8, status="promoted")
     client = StubMlflowClient(
-        versions=[model_version(7, "candidate-run")],
-        metrics={"candidate-run": candidate_metrics, "production-run": production_metrics},
-        production=model_version(6, "production-run"),
+        [production, candidate],
+        production=production,
     )
+    loader = RecordingLoader([task(11)])
     logs = []
 
-    with pytest.raises(PromotionError, match="no model alias was changed"):
-        promote_latest_model(client, log=logs.append)
+    with pytest.raises(PromotionError) as error:
+        promote_pending_model(
+            client,
+            loader=loader,
+            now_id=20,
+            scorer=RecordingScorer({}),
+            min_eval_rows=1,
+            log=logs.append,
+        )
 
+    assert error.value.decision == "FAIL_CLOSED_MISSING_TRAIN_BOUNDARY"
     assert client.alias_updates == []
-    assert "decision=FAIL_CLOSED_MISSING_METRIC" in logs[-1]
+    assert loader.calls == []
+    assert "decision=FAIL_CLOSED_MISSING_TRAIN_BOUNDARY" in logs[-1]
 
 
-def test_no_registered_versions_fails_without_alias_changes():
-    production = model_version(4, "production-run")
-    staging = model_version(3, "staging-run")
+def test_missing_older_production_boundary_uses_the_candidate_cutoff():
+    candidate = model_version(2, train_max_id=10, status="pending")
+    production = model_version(1, status="promoted")
     client = StubMlflowClient(
-        versions=[], metrics={}, production=production, staging=staging
+        [production, candidate],
+        production=production,
+    )
+    rows = [task(11), task(12)]
+    loader = RecordingLoader(rows)
+    scorer = RecordingScorer({uri("2"): 0.90, uri("1"): 0.80})
+
+    result = promote_pending_model(
+        client,
+        loader=loader,
+        now_id=20,
+        scorer=scorer,
+        min_eval_rows=2,
     )
 
-    with pytest.raises(PromotionError, match="No registered versions"):
-        promote_latest_model(client)
+    assert result.decision == "PROMOTED_TO_STAGING"
+    assert loader.calls == [(10, 20)]
+
+
+def test_missing_newer_production_boundary_fails_closed():
+    candidate = model_version(2, train_max_id=10, status="pending")
+    production = model_version(3, status="promoted")
+    client = StubMlflowClient(
+        [production, candidate],
+        production=production,
+    )
+    loader = RecordingLoader([task(11)])
+    logs = []
+
+    with pytest.raises(PromotionError) as error:
+        promote_pending_model(
+            client,
+            loader=loader,
+            now_id=20,
+            scorer=RecordingScorer({}),
+            min_eval_rows=1,
+            log=logs.append,
+        )
+
+    assert error.value.decision == "FAIL_CLOSED_MISSING_TRAIN_BOUNDARY"
+    assert client.alias_updates == []
+    assert loader.calls == []
+    assert "not older than the candidate" in str(error.value)
+
+
+def test_alias_update_failure_leaves_aliases_and_tags_unchanged():
+    candidate = model_version(2, train_max_id=10, status="pending")
+    production = model_version(1, train_max_id=8, status="promoted")
+    client = StubMlflowClient(
+        [production, candidate],
+        production=production,
+        alias_update_error=RuntimeError("alias update unavailable"),
+    )
+    loader = RecordingLoader([task(11), task(12)])
+    scorer = RecordingScorer({uri("2"): 0.90, uri("1"): 0.80})
+
+    with pytest.raises(RuntimeError, match="alias update unavailable"):
+        promote_pending_model(
+            client,
+            loader=loader,
+            now_id=20,
+            scorer=scorer,
+            min_eval_rows=2,
+        )
 
     assert client.alias_updates == []
     assert client.aliases["production"] is production
-    assert client.aliases["staging"] is staging
-    assert client.alias_lookups == []
+    assert "staging" not in client.aliases
+    assert client.tag_calls == []
 
 
-def test_other_alias_lookup_errors_are_not_treated_as_missing_alias():
-    class RegistryUnavailableClient(StubMlflowClient):
-        def get_model_version_by_alias(self, name, alias):
-            raise RuntimeError("registry unavailable")
-
-    production = model_version(6, "production-run")
-    staging = model_version(5, "staging-run")
-    client = RegistryUnavailableClient(
-        versions=[model_version(8, "candidate-run")],
-        metrics={"candidate-run": {"f1_macro": 0.9}},
+def test_registry_read_failure_leaves_aliases_unchanged():
+    production = model_version(1, train_max_id=8, status="promoted")
+    client = StubMlflowClient(
+        [production],
         production=production,
-        staging=staging,
+        search_error=RuntimeError("registry unavailable"),
     )
 
     with pytest.raises(RuntimeError, match="registry unavailable"):
-        promote_latest_model(client)
+        promote_pending_model(
+            client,
+            loader=RecordingLoader([]),
+            now_id=20,
+            min_eval_rows=1,
+        )
 
     assert client.alias_updates == []
     assert client.aliases["production"] is production
-    assert client.aliases["staging"] is staging
 
 
-@pytest.mark.parametrize(
-    "failure_point", ["search", "candidate_metric", "production_metric"]
-)
-def test_registry_read_failures_leave_aliases_unchanged(failure_point):
-    class FailingRegistryClient(StubMlflowClient):
-        def search_model_versions(self, *, filter_string):
-            if failure_point == "search":
-                raise RuntimeError("registry unavailable")
-            return super().search_model_versions(filter_string=filter_string)
+def test_first_candidate_accepts_mlflow_invalid_parameter_missing_alias():
+    class InvalidParameterClient(StubMlflowClient):
+        def get_model_version_by_alias(self, name, alias):
+            self.alias_lookups.append((name, alias))
+            if alias == "production":
+                raise InvalidParameterAliasError(
+                    "INVALID_PARAMETER_VALUE: Registered model alias "
+                    "production not found."
+                )
+            return super().get_model_version_by_alias(name, alias)
 
-        def get_run(self, run_id):
-            if failure_point == "candidate_metric" and run_id == "candidate-run":
-                raise RuntimeError("candidate run unavailable")
-            if failure_point == "production_metric" and run_id == "production-run":
-                raise RuntimeError("production run unavailable")
-            return super().get_run(run_id)
+    candidate = model_version(2, train_max_id=10, status="pending")
+    client = InvalidParameterClient([candidate])
 
-    production = model_version(6, "production-run")
-    staging = model_version(5, "staging-run")
-    client = FailingRegistryClient(
-        versions=[model_version(7, "candidate-run")],
-        metrics={"candidate-run": {"f1_macro": 0.9}, "production-run": {"f1_macro": 0.8}},
-        production=production,
-        staging=staging,
+    result = promote_pending_model(
+        client,
+        loader=RecordingLoader([]),
+        now_id=20,
+        min_eval_rows=1,
     )
 
-    with pytest.raises(RuntimeError):
-        promote_latest_model(client)
+    assert result.decision == "INITIAL_STAGING_CANDIDATE"
+    assert client.alias_updates == [(MODEL_NAME, "staging", "2")]
+
+
+def test_unrelated_invalid_parameter_alias_error_is_not_treated_as_missing():
+    class InvalidParameterClient(StubMlflowClient):
+        def get_model_version_by_alias(self, name, alias):
+            self.alias_lookups.append((name, alias))
+            raise InvalidParameterAliasError(
+                "INVALID_PARAMETER_VALUE: Invalid model version alias value."
+            )
+
+    production = model_version(1, train_max_id=8, status="promoted")
+    client = InvalidParameterClient(
+        [production, model_version(2, train_max_id=10, status="pending")],
+        production=production,
+    )
+
+    with pytest.raises(InvalidParameterAliasError, match="Invalid model version alias"):
+        promote_pending_model(
+            client,
+            loader=RecordingLoader([]),
+            now_id=20,
+            min_eval_rows=1,
+        )
 
     assert client.alias_updates == []
     assert client.aliases["production"] is production
-    assert client.aliases["staging"] is staging
 
 
-def test_staging_alias_update_failure_fails_without_changing_aliases():
-    class AliasUpdateFailureClient(StubMlflowClient):
-        def set_registered_model_alias(self, name, alias, version):
-            raise RuntimeError("alias update unavailable")
-
-    production = model_version(6, "production-run")
-    staging = model_version(5, "staging-run")
-    client = AliasUpdateFailureClient(
-        versions=[model_version(7, "candidate-run")],
-        metrics={"candidate-run": {"f1_macro": 0.9}, "production-run": {"f1_macro": 0.8}},
-        production=production,
+def test_find_pending_candidate_returns_the_oldest_pending_version():
+    staging = model_version(1, train_max_id=5, status="promoted")
+    pending_old = model_version(2, train_max_id=6, status="pending")
+    pending_new = model_version(3, train_max_id=7, status="pending")
+    rejected = model_version(4, train_max_id=8, status="rejected")
+    client = StubMlflowClient(
+        [pending_new, staging, rejected, pending_old],
         staging=staging,
     )
 
-    with pytest.raises(RuntimeError, match="alias update unavailable"):
-        promote_latest_model(client)
-
-    assert client.alias_updates == []
-    assert client.aliases["production"] is production
-    assert client.aliases["staging"] is staging
+    assert find_pending_candidate(client, MODEL_NAME) is pending_old
 
 
-def test_main_returns_failure_when_registry_is_unavailable(monkeypatch, capsys):
-    production = model_version(6, "production-run")
-    staging = model_version(5, "staging-run")
-
-    class RegistryUnavailableClient(StubMlflowClient):
-        def search_model_versions(self, *, filter_string):
-            raise RuntimeError("registry unavailable")
-
-    client = RegistryUnavailableClient(
-        versions=[model_version(7, "candidate-run")],
-        metrics={},
-        production=production,
-        staging=staging,
-    )
-    tracking = ModuleType("mlflow.tracking")
-    tracking.MlflowClient = lambda tracking_uri: client
-    mlflow = ModuleType("mlflow")
-    mlflow.__path__ = []
-
-    monkeypatch.setitem(sys.modules, "mlflow", mlflow)
-    monkeypatch.setitem(sys.modules, "mlflow.tracking", tracking)
-    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://mlflow.test:5000")
+def test_main_requires_a_tracking_uri(monkeypatch, capsys):
+    monkeypatch.delenv("MLFLOW_TRACKING_URI", raising=False)
 
     assert main() == 1
-    assert "promotion failed: registry unavailable" in capsys.readouterr().err
-    assert client.alias_updates == []
-    assert client.aliases["production"] is production
-    assert client.aliases["staging"] is staging
+    assert "MLFLOW_TRACKING_URI is required" in capsys.readouterr().err
+
+
+def test_main_prints_the_fail_closed_decision(monkeypatch, capsys):
+    tracking = pytest.importorskip("mlflow.tracking")
+    candidate = model_version(2, status="pending")
+    client = StubMlflowClient([candidate])
+
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://mlflow.test:5000")
+    monkeypatch.setattr("jobs.promote.build_database_url", lambda environment: "sqlite://")
+    monkeypatch.setattr("jobs.promote.max_labeled_task_id", lambda url: 20)
+    monkeypatch.setattr("jobs.promote.load_labeled_tasks", lambda url, after, up_to: [])
+    monkeypatch.setattr(tracking, "MlflowClient", lambda tracking_uri: client)
+
+    assert main() == 1
+    error = capsys.readouterr().err
+    assert "decision=FAIL_CLOSED_MISSING_TRAIN_BOUNDARY" in error
+    assert "no usable train_max_id" in error

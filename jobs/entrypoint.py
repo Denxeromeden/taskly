@@ -11,45 +11,9 @@ from pathlib import Path
 from typing import Mapping
 
 from sqlalchemy import create_engine, text
-from sqlalchemy.engine import URL
 from sqlalchemy.exc import SQLAlchemyError
 
-
-SECRET_ENVIRONMENT = {
-    "TASKS_DB_HOST": "host",
-    "TASKS_DB_PORT": "port",
-    "TASKS_DB_NAME": "dbname",
-    "TASKS_DB_USERNAME": "username",
-    "TASKS_DB_PASSWORD": "password",
-}
-
-
-def build_database_url(environment: Mapping[str, str]) -> str:
-    """Build a PostgreSQL URL while safely encoding credential characters."""
-    missing = [key for key in SECRET_ENVIRONMENT if not environment.get(key)]
-    if missing:
-        raise ValueError(
-            "Missing required database environment variables: " + ", ".join(missing)
-        )
-
-    try:
-        port = int(environment["TASKS_DB_PORT"])
-    except ValueError as exc:
-        raise ValueError("TASKS_DB_PORT must be an integer") from exc
-
-    if not 1 <= port <= 65535:
-        raise ValueError("TASKS_DB_PORT must be between 1 and 65535")
-
-    url = URL.create(
-        drivername="postgresql+psycopg2",
-        username=environment["TASKS_DB_USERNAME"],
-        password=environment["TASKS_DB_PASSWORD"],
-        host=environment["TASKS_DB_HOST"],
-        port=port,
-        database=environment["TASKS_DB_NAME"],
-        query={"sslmode": "require"},
-    )
-    return url.render_as_string(hide_password=False)
+from jobs.db import SECRET_ENVIRONMENT, build_database_url
 
 
 def _child_environment(environment: Mapping[str, str]) -> dict[str, str]:

@@ -258,7 +258,7 @@ jobs:
           # dropped when they cross a job output boundary.
           printf 'ml_jobs_image=%s\n' "${registry}/mlflowops/ml-jobs:${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Run training, staging promotion and staging smoke test
+      - name: Run staging promotion, staging smoke test and training
         id: pipeline
         shell: bash
         env:
@@ -387,75 +387,128 @@ jobs:
           run_name="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           staging_ready=false
 
-          train_job="train-${run_name}"
-          create_job jobs/manifests/train.yaml "$train_job"
-          # train.yaml has activeDeadlineSeconds 1200; allow a short margin.
-          if ! wait_for_job "$train_job" 1260; then
-            {
-              summary_header
-              echo "Training failed or timed out on the Spot-only NodePool. No promotion Job was created and staging was left unchanged."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "Training did not complete on the Spot-only NodePool; no on-demand fallback is configured." >&2
-            exit 1
-          fi
-
           promote_job="promote-${run_name}"
           create_job jobs/manifests/promote.yaml "$promote_job"
-          wait_for_job "$promote_job" 360 false
+          if ! wait_for_job "$promote_job" 660 false; then
+            {
+              summary_header
+              echo "The promotion Job failed or timed out before training. Staging may have been updated if the Job failed after moving the alias; inspect its logs before retrying."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "Promotion did not complete; no new challenger was trained." >&2
+            exit 1
+          fi
           promotion_logs="$(kubectl -n ml-jobs logs "job/${promote_job}" --all-containers=true --prefix)"
           printf '%s\n' "$promotion_logs"
 
           decision="$(grep -Eo 'decision=[A-Z_]+' <<< "$promotion_logs" | tail -n1 | cut -d= -f2 || true)"
           candidate_version="$(grep -Eo 'candidate_version=[0-9]+' <<< "$promotion_logs" | tail -n1 | cut -d= -f2 || true)"
 
-          if [[ "$decision" == "INITIAL_STAGING_CANDIDATE" || "$decision" == "PROMOTED_TO_STAGING" ]]; then
-            if ! kubectl -n staging get deployment serving-api >/dev/null 2>&1; then
+          case "$decision" in
+            DEFERRED_INSUFFICIENT_NEW_DATA)
+              {
+                summary_header
+                echo "Promotion decision: \`DEFERRED_INSUFFICIENT_NEW_DATA\` (candidate \`${candidate_version:-unknown}\`)."
+                echo
+                echo "Fewer than the configured \`PROMOTION_MIN_EVAL_ROWS\` labeled tasks arrived after both models' training cutoffs. The candidate remains pending, staging was not changed, and training was skipped so the next lifecycle run evaluates the same challenger."
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "Promotion deferred until enough shared evaluation rows arrive; training skipped."
+              echo "staging_ready=false" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            FAIL_CLOSED_*)
               {
                 summary_header
                 echo "Promotion decision: \`${decision}\` (candidate \`${candidate_version:-unknown}\`)."
                 echo
-                echo "The staging alias moved, but \`staging/serving-api\` does not exist. Reconcile the \`serving-staging\` Application before retrying."
+                echo "The promotion Job failed closed while preparing the shared-row evaluation. Staging was not changed and training was skipped."
               } >> "$GITHUB_STEP_SUMMARY"
-              echo "Staging promotion succeeded but staging/serving-api is not deployed yet." >&2
+              echo "Promotion failed closed; staging was not changed and no new challenger was trained." >&2
               exit 1
-            fi
+              ;;
+            INITIAL_STAGING_CANDIDATE|PROMOTED_TO_STAGING)
+              if ! kubectl -n staging get deployment serving-api >/dev/null 2>&1; then
+                {
+                  summary_header
+                  echo "Promotion decision: \`${decision}\` (candidate \`${candidate_version:-unknown}\`)."
+                  echo
+                  echo "The staging alias moved, but \`staging/serving-api\` does not exist. Reconcile the \`serving-staging\` Application before retrying."
+                } >> "$GITHUB_STEP_SUMMARY"
+                echo "Staging promotion succeeded but staging/serving-api is not deployed yet." >&2
+                exit 1
+              fi
 
-            kubectl -n staging rollout restart deployment/serving-api
-            wait_for_staging_rollout
+              kubectl -n staging rollout restart deployment/serving-api
+              wait_for_staging_rollout
 
-            smoke_job="staging-smoke-${run_name}"
-            create_job jobs/manifests/staging-smoke.yaml "$smoke_job"
-            if ! wait_for_job "$smoke_job" 300; then
+              smoke_job="staging-smoke-${run_name}"
+              create_job jobs/manifests/staging-smoke.yaml "$smoke_job"
+              if ! wait_for_job "$smoke_job" 300; then
+                {
+                  summary_header
+                  echo "Promotion decision: \`${decision}\` (candidate \`${candidate_version:-unknown}\`)."
+                  echo
+                  echo "Staging smoke test failed. Production approval was not requested and training was skipped."
+                } >> "$GITHUB_STEP_SUMMARY"
+                exit 1
+              fi
+
+              staging_ready=true
               {
                 summary_header
                 echo "Promotion decision: \`${decision}\` (candidate \`${candidate_version:-unknown}\`)."
-                echo
-                echo "Staging smoke test failed. Production approval was not requested."
+                if [[ "$decision" == "PROMOTED_TO_STAGING" ]]; then
+                  echo "- Evaluation: shared labeled rows newer than both models' training cutoffs"
+                fi
+                echo "- Staging rollout: available"
+                echo "- Staging smoke: passed"
               } >> "$GITHUB_STEP_SUMMARY"
+              ;;
+            REJECTED_METRIC_REGRESSION)
+              {
+                summary_header
+                echo "Promotion decision: \`REJECTED_METRIC_REGRESSION\` (candidate \`${candidate_version:-unknown}\`)."
+                echo
+                echo "The candidate lost the same-data comparison on labeled rows newer than both models' training cutoffs. Staging alias and Deployment were left unchanged. A new challenger will be trained this run."
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "Candidate rejected on the shared eval window; staging left unchanged."
+              ;;
+            NOOP_ALREADY_PRODUCTION)
+              {
+                summary_header
+                echo "Promotion decision: \`NOOP_ALREADY_PRODUCTION\` (candidate \`${candidate_version:-unknown}\`)."
+                echo
+                echo "The pending challenger is already the production version. Staging was left unchanged. A new challenger will be trained this run."
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "Pending challenger is already production; staging left unchanged."
+              ;;
+            NO_PENDING_CANDIDATE)
+              {
+                summary_header
+                echo "Promotion decision: \`NO_PENDING_CANDIDATE\`."
+                echo
+                echo "There was no pending challenger from a previous run. A new challenger will be trained this run and evaluated on the next lifecycle run."
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "No pending challenger; training a new candidate."
+              ;;
+            *)
+              {
+                summary_header
+                echo "Promotion completed without a recognized decision. Staging was not restarted, production approval was not requested, and training was skipped."
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "Promotion completed without a recognized decision; staging was not restarted and no new challenger was trained." >&2
               exit 1
-            fi
+              ;;
+          esac
 
-            staging_ready=true
+          train_job="train-${run_name}"
+          create_job jobs/manifests/train.yaml "$train_job"
+          # train.yaml has activeDeadlineSeconds 1200; allow a short margin.
+          if ! wait_for_job "$train_job" 1260; then
             {
               summary_header
-              echo "Promotion decision: \`${decision}\` (candidate \`${candidate_version:-unknown}\`)."
-              echo "- Staging rollout: available"
-              echo "- Staging smoke: passed"
+              echo "Training failed or timed out on the Spot-only NodePool. No new challenger was registered; any promotion decision already applied to staging remains in place."
             } >> "$GITHUB_STEP_SUMMARY"
-          elif [[ "$decision" == "REJECTED_METRIC_REGRESSION" ]]; then
-            {
-              summary_header
-              echo "Promotion decision: \`REJECTED_METRIC_REGRESSION\` (candidate \`${candidate_version:-unknown}\`)."
-              echo
-              echo "Staging alias and Deployment were left unchanged. Production approval was not requested."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "Candidate rejected; staging alias and running Deployment were left unchanged."
-          else
-            {
-              summary_header
-              echo "Promotion completed without a recognized decision. Staging was not restarted and production approval was not requested."
-            } >> "$GITHUB_STEP_SUMMARY"
-            echo "Promotion completed without a recognized decision; staging was not restarted." >&2
+            echo "Training did not complete on the Spot-only NodePool; no on-demand fallback is configured." >&2
             exit 1
           fi
 
@@ -567,7 +620,7 @@ jobs:
           sys.stdout.write(rendered)
           PY
 
-          deadline=$(( $(date +%s) + 360 ))
+          deadline=$(( $(date +%s) + 660 ))
           while (( $(date +%s) < deadline )); do
             job_json="$(kubectl -n ml-jobs get job "$job_name" -o json)"
             succeeded="$(jq -r '.status.succeeded // 0' <<< "$job_json")"

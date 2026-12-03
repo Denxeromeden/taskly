@@ -35,9 +35,20 @@ flowchart TD
     SPOT[Karpenter training Spot NodePool] --> TRAIN
     TRAIN -->|model and metrics| MLFLOW[MLflow tracking and registry]
     MLFLOW --> CHECK{Candidate metric >= production?}
+    TRIGGER[ML lifecycle workflow] --> PROMOTE[Promotion Job]
+    DB[(RDS: labelled task data)] --> PROMOTE
+    MLFLOW[MLflow tracking and registry] --> PROMOTE
+    PROMOTE -->|No pending challenger or no-op| TRAIN[Training Job]
+    PROMOTE --> CHECK{Candidate F1 >= production F1<br/>on shared new rows?}
     CHECK -->|Rejected| KEEP[Keep current staging unchanged]
+    CHECK -->|Deferred| HOLD[Keep challenger pending<br/>skip training]
     CHECK -->|Accepted| STAGE[Set staging alias]
     STAGE --> SMOKE[Restart staging and run smoke test]
+    SMOKE --> TRAIN
+    KEEP --> TRAIN
+    DB --> TRAIN
+    SPOT[Karpenter training Spot NodePool] --> TRAIN
+    TRAIN -->|model, cutoff and pending tag| MLFLOW
     SMOKE --> APPROVAL[Protected production approval]
     APPROVAL --> PROD[Set production alias]
     PROD --> SERVE[Production serving API]
@@ -86,16 +97,28 @@ Production serving uses a CPU-based HPA (70% target, 2–4 replicas). Staging re
 The main workflow is `ML lifecycle`. It can be started after a successful CI run on `main`, on its
 daily schedule, or manually from GitHub Actions.
 
-1. **Train:** a Kubernetes Job reads labelled rows from the Tasks PostgreSQL database, trains the
-   classifier and logs its parameters, metrics and model to MLflow. The Job is restricted to the
-   `training-spot` Karpenter NodePool; there is no on-demand fallback.
-2. **Evaluate:** the candidate's `f1_macro` is compared with the model currently behind
-   `@production`. The first successful run can initialise `@staging` when no production model
-   exists. Otherwise, a candidate must score at least as well as production.
-3. **Stage:** an accepted candidate receives the `@staging` alias. The staging serving Deployment
-   is restarted and an in-cluster smoke test checks the prediction service. A rejected candidate
-   leaves the existing staging alias and Deployment unchanged.
-4. **Release:** after a successful CI push to `main`, the workflow requests production promotion once staging succeeds. The protected `production` GitHub Environment requires reviewer approval before the workflow changes `@production`. Scheduled and manual runs do not request production by default; a manual run can request it with `full_release: true`.
+1. **Train:** a Kubernetes Job reads all labelled rows from the Tasks PostgreSQL database, trains
+   the classifier and logs its parameters, metrics and model to MLflow. It records the exact
+   `train_max_id` of the labelled snapshot, logs a dataset hash and tags the new model version
+   `pending`. The Job is restricted to the `training-spot` Karpenter NodePool; there is no
+   on-demand fallback.
+2. **Evaluate:** the next lifecycle run resolves the oldest pending challenger. The candidate and
+   the model currently behind `@production` are scored on the same labelled rows whose IDs are
+   above both models' `train_max_id` and at or below the current maximum task ID. The candidate
+   must score at least as well as production (`>=`) on that shared window; historical logged
+   `f1_macro` values are not compared. If fewer than `PROMOTION_MIN_EVAL_ROWS` (100 by default)
+   shared rows exist, promotion is deferred and the challenger remains pending. Promotion runs
+   before training, so a newly trained challenger is evaluated on the following lifecycle run.
+3. **Stage:** a promoted candidate receives the `@staging` alias. The staging serving Deployment
+   is restarted and an in-cluster smoke test checks the prediction service. A rejected or deferred
+   candidate leaves the existing staging alias and Deployment unchanged. A deferral also skips
+   training so that only one challenger stays pending; the first run with no production model can
+   initialise `@staging` without a comparison.
+4. **Release:** a production release must be explicitly requested with `full_release: true` on a
+   manual `ML lifecycle` run. After staging succeeds, the protected `production` GitHub Environment
+   requires reviewer approval before the workflow moves `@production` and verifies the public
+   prediction endpoint. The release Job re-runs the same shared-row comparison against the current
+   production version and fails closed if too few new labelled rows are available.
 5. **Rollback:** the protected `Production rollback` workflow can restore an existing registered
    model version to `@production`, restart serving and verify the public prediction response.
 
@@ -190,7 +213,7 @@ expected checks and credential-rotation steps.
 |---|---|---|
 | `CI security` | Pull request, push to `main`, manual | Tests, dependency/code/configuration scans, Terraform and Helm validation; calls image release when required |
 | `Image release` | Reusable workflow called by CI on image-relevant changes to `main` | Build, scan and publish the MLflow, jobs and serving images; commit immutable SHA tags |
-| `ML lifecycle` | Successful CI push to `main`, daily at 02:00 UTC, manual | Train on Spot, evaluate, promote to staging, smoke test and optionally request production approval |
+| `ML lifecycle` | Successful CI push to `main`, daily at 02:00 UTC, manual | Resolve a pending challenger on shared new rows, train the next challenger, stage and smoke-test, then optionally request production approval |
 | `ML jobs` | Manual from `main` | Seed labelled starter data or append normal/drift synthetic data |
 | `Production rollback` | Manual from `main`, protected `production` Environment | Restore an existing model version and verify production serving |
 | `Monitoring validation` | Pull request, push to `main`, manual | Lint and render monitoring and serving charts |

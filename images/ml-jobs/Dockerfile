@@ -7,6 +7,7 @@ FROM python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_NO_CACHE_DIR=1 \
     HOME=/tmp
@@ -34,7 +35,8 @@ RUN pip install --no-cache-dir --no-compile \
  && rm -f /tmp/model-requirements.txt /tmp/drift-requirements.txt /tmp/ml-runtime.txt
 
 COPY --chown=10001:10001 model/train.py model/generate_data.py model/simulate_data.py /app/model/
-COPY --chown=10001:10001 jobs/entrypoint.py jobs/promote.py jobs/promote_production.py \
+COPY --chown=10001:10001 jobs/db.py jobs/promotion_eval.py jobs/entrypoint.py \
+     jobs/promote.py jobs/promote_production.py \
      jobs/rollback_production.py jobs/smoke_staging.py jobs/verify_production.py \
      jobs/drift.py /app/jobs/
 
